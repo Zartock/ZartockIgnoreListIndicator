@@ -1,6 +1,6 @@
 ## Interface: 16001
 ## Title: Zartock Ignore List Indicator
-## Notes: Marks people on your ignore list on the default party and raid frames. /zii test to preview.
-## Version: 0.1.0
+## Notes: Marks people on your ignore list on the default party and raid frames and in the group browser. /zii test to preview.
+## Version: 0.2.0
 
 Core.lua
