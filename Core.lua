@@ -1,7 +1,7 @@
 -- Zartock Ignore List Indicator
 --
 -- Draws a big red "X" across the default party and raid frames of anyone who
--- is on your ignore list.
+-- is on your ignore list, and marks ignored players in the group browser.
 --
 -- Each CompactUnitFrame gets a plain (non-secure) child frame holding the
 -- marker, so showing and hiding it works in combat too. Names and GUIDs can be
@@ -142,6 +142,186 @@ local function UpdateAll()
 end
 
 --------------------------------------------------------------------------------
+-- Group browser
+--------------------------------------------------------------------------------
+-- The group browser (Blizzard_GroupFinder_VanillaStyle) loads on demand. Each
+-- row is drawn by LFGBrowseSearchEntry_Update and the hover tooltip by
+-- LFGBrowseSearchEntryTooltip_UpdateAndShow; both are hooked, so the marks are
+-- added right after Blizzard has drawn them.
+--
+-- A row gets a red tint when anyone in the listing is ignored. An ignored
+-- leader's name turns red and is struck through, and a group with an ignored
+-- member gets a red X over its group icon. In the tooltip every ignored name
+-- is red and struck through.
+
+local BROWSER_ADDON = "Blizzard_GroupFinder_VanillaStyle";
+local IGNORED_NAME_COLOR = { 1, 0.15, 0.15 };
+local ROW_TINT = { 1, 0, 0, 0.18 };
+local GROUP_ICON = "Interface\\RaidFrame\\ReadyCheck-NotReady";
+
+local rowMarks = setmetatable({}, { __mode = "k" });   -- [row] = { tint, icon, strike, ... }
+local nameStrikes = setmetatable({}, { __mode = "k" }); -- [FontString] = line texture
+local browserHooked = false;
+
+local function IsNameIgnored(name)
+    if type(name) ~= "string" or IsSecret(name) or name == "" then
+        return false;
+    end
+
+    if testMode then
+        return true;
+    end
+
+    local ok, ignored = pcall(C_FriendList.IsIgnored, name);
+    return ok and not IsSecret(ignored) and ignored == true;
+end
+
+-- Draws or hides a line through the text of a FontString.
+local function SetStruckThrough(fontString, struck)
+    local line = nameStrikes[fontString];
+    if not struck then
+        if line then
+            line:Hide();
+        end
+        return;
+    end
+
+    if not line then
+        line = fontString:GetParent():CreateTexture(nil, "OVERLAY", nil, 7);
+        line:SetColorTexture(unpack(IGNORED_NAME_COLOR));
+        line:SetHeight(2);
+        line:SetPoint("LEFT", fontString, "LEFT");
+        nameStrikes[fontString] = line;
+    end
+
+    -- Only as long as the text: a name cut short with "..." keeps its width.
+    local width = fontString:GetStringWidth();
+    local maxWidth = fontString:GetWidth();
+    if maxWidth and maxWidth > 0 and maxWidth < width then
+        width = maxWidth;
+    end
+    line:SetWidth(math.max(width, 1));
+    line:Show();
+end
+
+-- Returns whether the leader is ignored and whether anyone is.
+local function FindIgnoredInListing(resultID, info)
+    local leaderIgnored = IsNameIgnored(info.leaderName);
+    local anyIgnored = leaderIgnored;
+
+    for i = 1, info.numMembers or 0 do
+        if anyIgnored then
+            break;
+        end
+        local ok, member = pcall(C_LFGList.GetSearchResultPlayerInfo, resultID, i);
+        if ok and member and IsNameIgnored(member.name) then
+            anyIgnored = true;
+        end
+    end
+
+    return leaderIgnored, anyIgnored;
+end
+
+-- fromBlizzard: the row was just drawn by Blizzard, so its name has the
+-- normal colour again.
+local function MarkRow(row, fromBlizzard)
+    local marks = rowMarks[row];
+    if marks and fromBlizzard then
+        marks.recoloured = false;
+    end
+
+    local leaderIgnored, anyIgnored = false, false;
+    local resultID = row.resultID;
+    local info = resultID and C_LFGList.GetSearchResultInfo(resultID);
+    if info and not info.hasSelf then
+        leaderIgnored, anyIgnored = FindIgnoredInListing(resultID, info);
+    end
+
+    if not anyIgnored and not marks then
+        return;
+    end
+
+    if not marks then
+        marks = {};
+        marks.tint = row:CreateTexture(nil, "BACKGROUND", nil, 7);
+        marks.tint:SetAllPoints(row);
+        marks.tint:SetColorTexture(unpack(ROW_TINT));
+
+        marks.icon = row:CreateTexture(nil, "OVERLAY", nil, 7);
+        marks.icon:SetTexture(GROUP_ICON);
+        marks.icon:SetSize(16, 16);
+        marks.icon:SetPoint("CENTER", row.PartyIcon, "CENTER");
+
+        rowMarks[row] = marks;
+    end
+
+    marks.tint:SetShown(anyIgnored);
+    -- The group icon is only there for groups; solo rows put the name in its place.
+    marks.icon:SetShown(anyIgnored and info.numMembers > 1);
+
+    if leaderIgnored and not marks.recoloured then
+        marks.r, marks.g, marks.b = row.Name:GetTextColor();
+        row.Name:SetTextColor(unpack(IGNORED_NAME_COLOR));
+        marks.recoloured = true;
+    elseif not leaderIgnored and marks.recoloured then
+        row.Name:SetTextColor(marks.r, marks.g, marks.b);
+        marks.recoloured = false;
+    end
+    SetStruckThrough(row.Name, leaderIgnored);
+end
+
+local function MarkTooltip(tooltip)
+    local function MarkMember(member)
+        if not member or not member.Name then
+            return;
+        end
+        local ignored = member:IsShown() and IsNameIgnored(member.Name:GetText());
+        if ignored then
+            member.Name:SetTextColor(unpack(IGNORED_NAME_COLOR));
+        end
+        SetStruckThrough(member.Name, ignored);
+    end
+
+    MarkMember(tooltip.Leader);
+    if tooltip.memberPool then
+        for member in tooltip.memberPool:EnumerateActive() do
+            MarkMember(member);
+        end
+    end
+end
+
+-- After the ignore list or test mode changes.
+local function MarkVisibleRows()
+    local browse = LFGBrowseFrame;
+    if not browserHooked or not browse or not browse.ScrollBox or not browse:IsShown() then
+        return;
+    end
+
+    browse.ScrollBox:ForEachFrame(function(row)
+        if row.resultID and row.Name then
+            MarkRow(row, false);
+        end
+    end);
+end
+
+local function HookGroupBrowser()
+    if browserHooked or not LFGBrowseSearchEntry_Update then
+        return;
+    end
+    browserHooked = true;
+
+    hooksecurefunc("LFGBrowseSearchEntry_Update", function(row)
+        if row and row.Name then
+            MarkRow(row, true);
+        end
+    end);
+
+    if LFGBrowseSearchEntryTooltip_UpdateAndShow then
+        hooksecurefunc("LFGBrowseSearchEntryTooltip_UpdateAndShow", MarkTooltip);
+    end
+end
+
+--------------------------------------------------------------------------------
 -- Slash command
 --------------------------------------------------------------------------------
 
@@ -153,7 +333,8 @@ SlashCmdList["ZARTOCKIGNORELISTINDICATOR"] = function(msg)
     if msg == "test" then
         testMode = not testMode;
         UpdateAll();
-        Print(testMode and "test mode on: every group member is marked." or "test mode off.");
+        MarkVisibleRows();
+        Print(testMode and "test mode on: every group member and every group browser listing is marked." or "test mode off.");
     elseif msg == "list" then
         local found = false;
         ForEachGroupFrame(function(unitFrame)
@@ -170,7 +351,7 @@ SlashCmdList["ZARTOCKIGNORELISTINDICATOR"] = function(msg)
             Print("nobody in your group is on your ignore list.");
         end
     else
-        Print("/zii test - mark every group member, to check how it looks");
+        Print("/zii test - mark every group member and group browser listing, to check how it looks");
         Print("/zii list - name the ignored people in your group");
     end
 end;
@@ -189,15 +370,21 @@ events:RegisterEvent("PLAYER_REGEN_ENABLED"); -- secret values usually clear aft
 
 events:SetScript("OnEvent", function(_, event, arg1)
     if event == "ADDON_LOADED" then
-        if arg1 ~= ADDON_NAME then
-            return;
+        if arg1 == ADDON_NAME then
+            hooksecurefunc("CompactUnitFrame_SetUnit", UpdateUnitFrame);
+            hooksecurefunc("CompactUnitFrame_UpdateUnitEvents", UpdateUnitFrame);
+            HookGroupBrowser(); -- in case the group browser loaded first
+        elseif arg1 == BROWSER_ADDON then
+            HookGroupBrowser();
         end
 
-        events:UnregisterEvent("ADDON_LOADED");
-
-        hooksecurefunc("CompactUnitFrame_SetUnit", UpdateUnitFrame);
-        hooksecurefunc("CompactUnitFrame_UpdateUnitEvents", UpdateUnitFrame);
+        if browserHooked then
+            events:UnregisterEvent("ADDON_LOADED");
+        end
     else
         UpdateAll();
+        if event == "IGNORELIST_UPDATE" then
+            MarkVisibleRows();
+        end
     end
 end);
